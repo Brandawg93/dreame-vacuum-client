@@ -316,6 +316,106 @@ class TestCloudClient(unittest.TestCase):
         self.assertEqual(vacuum.model, "dreame.vacuum.r9999x")
 
 
+class TestErrorCodes(unittest.TestCase):
+    def test_codes_25_up_match_tasshack(self):
+        # Pinned from Tasshack's DreameVacuumErrorCode.
+        status = dv.parse_status({dv.P_ERROR: 25})
+        self.assertEqual(status["error"], "move")
+        status = dv.parse_status({dv.P_ERROR: 26})
+        self.assertEqual(status["error"], "flow_shielding")
+        status = dv.parse_status({dv.P_ERROR: 30})
+        self.assertEqual(status["error"], "fan_speed_error")
+        status = dv.parse_status({dv.P_ERROR: 40})
+        self.assertEqual(status["error"], "camera_fault")
+        status = dv.parse_status({dv.P_ERROR: 51})
+        self.assertEqual(status["error"], "filter_blocked")
+        # Codes Tasshack does not define stay numeric, never guessed.
+        status = dv.parse_status({dv.P_ERROR: 52})
+        self.assertEqual(status["error"], "unknown_52")
+
+
+class TestPackedCleaningMode(unittest.TestCase):
+    def test_split_combine_round_trip(self):
+        self.assertEqual(dv.split_cleaning_mode_value(0x1402), [2, 20, 0])
+        self.assertEqual(dv.combine_cleaning_mode_value([1, 20, 0]), 0x1401)
+        self.assertEqual(
+            dv.combine_cleaning_mode_value(
+                dv.split_cleaning_mode_value(0x32103)), 0x32103)
+
+    def test_mode_input_is_case_insensitive(self):
+        self.assertEqual(dv._choice(dv.CLEANING_MODES, "Sweep", "mode"),
+                         dv.CLEANING_MODES["sweep"])
+        self.assertEqual(dv._choice(dv.CLEANING_MODES, " MOP ", "mode"),
+                         dv.CLEANING_MODES["mop"])
+
+
+class TestDuplicateRoomNames(unittest.TestCase):
+    def test_two_bathrooms_get_numbered(self):
+        seg_inf = {
+            "4": {"type": 6, "index": 0},
+            "7": {"type": 6, "index": 1},
+            "5": {"type": 4, "index": 2},
+        }
+        rooms = dv.parse_rooms({"seg_inf": seg_inf})
+        self.assertEqual([r["name"] for r in rooms],
+                         ["Bathroom", "Bathroom 2", "Kitchen"])
+        self.assertEqual(len({r["name"] for r in rooms}), 3)
+
+
+class TestWriteResultChecking(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.tmp.name) / "config.json"
+        self.config = {"username": "user@example.com", "password": "hunter2",
+                       "region": "us", "country": "US", "lang": "en"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_cloud(self, rpc_payload):
+        cloud = dv.DreameCloud(self.config, self.config_path)
+        cloud._http = FakeTransport([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_SEND_COMMAND, 200, rpc_payload),
+        ])
+        return cloud
+
+    def test_set_property_rejected_code_fails(self):
+        cloud = self.make_cloud({"code": 0, "data": {"result": [
+            {"did": "111", "siid": 4, "piid": 4, "code": -1}]}})
+        with self.assertRaisesRegex(dv.DreameError, "code -1"):
+            cloud.set_property("111", 4, 4, 2)
+
+    def test_action_rejected_code_fails(self):
+        cloud = self.make_cloud({"code": 0, "data": {"result": {"code": -1}}})
+        with self.assertRaisesRegex(dv.DreameError, "code -1"):
+            cloud.action("111", *dv.A_START)
+
+    def test_write_with_no_result_fails(self):
+        cloud = self.make_cloud({"code": 0, "data": {"success": True}})
+        with self.assertRaisesRegex(dv.DreameError, "unconfirmed"):
+            cloud.set_property("111", 4, 4, 2)
+
+    def test_mode_write_preserves_packed_bytes(self):
+        # Reviewer's case: status 4/23 is 0x1402 (mode sweep, mop-wash
+        # byte 0x14); writing mode mop must produce 0x1401, not 1.
+        cloud = self.make_cloud({"code": 0, "data": {"result": [
+            {"did": "111", "siid": 4, "piid": 23, "value": 0x1402,
+             "code": 0}]}})
+        vacuum = dv.Vacuum(cloud, self.config)
+        vacuum.did = "111"
+        self.assertEqual(vacuum.cleaning_mode_write_value("mop"), 0x1401)
+        self.assertEqual(vacuum.cleaning_mode_write_value("sweep"), 0x1402)
+
+    def test_water_write_refused_on_self_wash_base(self):
+        vacuum = dv.Vacuum(None, self.config)
+        vacuum.model = "dreame.vacuum.r5025b"
+        with self.assertRaisesRegex(dv.DreameError, "self-wash base"):
+            vacuum.ensure_water_write_supported()
+        vacuum.model = "dreame.vacuum.r9999x"
+        vacuum.ensure_water_write_supported()  # no raise
+
+
 class TestConfig(unittest.TestCase):
     def test_missing_config(self):
         with tempfile.TemporaryDirectory() as tmp:

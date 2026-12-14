@@ -31,8 +31,8 @@ Commands (all print one JSON object):
     status                       state, battery, error, cleaning stats
     start | pause | dock | stop  movement commands (never auto-retried)
     suction <quiet|standard|strong|turbo>
-    water <low|medium|high>
-    mode <sweep|mop|sweep-mop|mop-after-sweep>
+    water <low|medium|high>      (refused on self-wash-base models)
+    mode <sweep|mop|sweep-mop|mop-after-sweep|customized>
     rooms                        list rooms (segment id + name) from map
     clean-rooms <id-or-name>...  clean specific room(s)
         [--repeat N] [--suction LEVEL] [--water LEVEL]
@@ -616,14 +616,41 @@ class DreameCloud:
                     values[(entry.get("siid"), entry.get("piid"))] = entry.get("value")
         return values
 
+    @staticmethod
+    def _check_write_result(result, what: str) -> None:
+        """Fail when a write's per-entry result reports rejection.
+
+        set_properties/action results carry a per-entry "code"; the
+        outer cloud response can say success while the device rejected
+        the entry (Tasshack checks result[0]["code"] != 0 the same
+        way). A missing result is also a failure: the change is
+        unconfirmed, not done.
+        """
+        if result is None or result == {} or result == []:
+            raise DreameError(
+                f"{what} returned no result from the device; "
+                "the change is unconfirmed")
+        entries = result if isinstance(result, list) else [result]
+        for entry in entries:
+            if isinstance(entry, dict):
+                code = entry.get("code")
+                if code not in (0, None):
+                    raise DreameError(
+                        f"{what} rejected by the device with code {code}: "
+                        f"{json.dumps(entry)[:200]}")
+
     def set_property(self, did: str, siid: int, piid: int, value) -> dict:
         params = [{"did": str(did), "siid": siid, "piid": piid, "value": value}]
-        return self._rpc(did, "set_properties", params)
+        result = self._rpc(did, "set_properties", params)
+        self._check_write_result(result, f"set property {siid}/{piid}")
+        return result
 
     def action(self, did: str, siid: int, aiid: int, params=None) -> dict:
         payload = {"did": str(did), "siid": siid, "aiid": aiid,
                    "in": params if params is not None else []}
-        return self._rpc(did, "action", payload)
+        result = self._rpc(did, "action", payload)
+        self._check_write_result(result, f"action {siid}/{aiid}")
+        return result
 
     # -- map files -----------------------------------------------------------
 
@@ -664,7 +691,8 @@ P_CLEANING_TIME = (4, 2)
 P_CLEANED_AREA = (4, 3)
 P_SUCTION = (4, 4)
 P_WATER = (4, 5)
-P_CLEANING_MODE = (4, 23)  # cleaning mode; may carry a 0x1400 mask on some models
+P_CLEANING_MODE = (4, 23)  # cleaning mode (low 2 bits); upper bytes pack
+# mop-wash area/time (byte 1) and mop humidity (byte 2) on self-wash bases
 P_CLEAN_MODE_SETTING = (2, 6)  # companion mode property, different encoding
 P_CUSTOMIZED_CLEANING = (4, 26)  # 1 = per-room customized settings govern
 P_PROGRESS = (4, 63)
@@ -702,16 +730,50 @@ SUCTION_LEVELS = {"quiet": 0, "standard": 1, "strong": 2, "turbo": 3}
 WATER_LEVELS = {"low": 1, "medium": 2, "high": 3}
 # Cleaning-mode encodings verified on dreame.vacuum.r5025b (L40 Ultra
 # Gen 2) by toggling each mode in the Dreamehome app and diffing
-# properties. This differs from the community-documented enum
-# (0=sweep, 1=mop, 2=sweep-mop, 3=mop-after-sweep), which does not
-# match this model's behavior. Selecting a mode in the app writes
-# both properties and clears the customized flag (4/26); selecting
-# Customize sets 4/26=1 and leaves the mode properties untouched.
+# properties. Tasshack's internal enum is 0=sweep, 1=mop, 2=sweep-mop,
+# 3=mop-after-sweep, but on mop-pad-lifting models it swaps raw 0 and
+# 2 when writing property 4/23, which produces exactly the device-side
+# values below: 0=sweep-mop, 2=sweep. Selecting a mode in the app
+# writes both properties and clears the customized flag (4/26);
+# selecting Customize sets 4/26=1 and leaves the mode properties
+# untouched.
 CLEANING_MODES = {"sweep-mop": 0, "mop": 1, "sweep": 2, "mop-after-sweep": 3}
 CLEAN_MODE_SETTING_VALUES = {"sweep": 1, "mop": 2, "sweep-mop": 3,
                              "mop-after-sweep": 4}
 
-# Common error codes; unknown codes are reported numerically, never guessed.
+
+def split_cleaning_mode_value(value: int) -> list[int]:
+    """Split a packed 4/23 value into [mode, byte1, byte2].
+
+    On self-wash-base models 4/23 packs more than the mode: byte 1 is
+    the mop-wash (self-clean) area/time and byte 2 is the mop humidity
+    (Tasshack's split_group_value/combine_group_value handle the same
+    packing). Mode writes must preserve bytes 1-2.
+    """
+    return [value & 0x3, (value >> 8) & 0xFF, (value >> 16) & 0xFF]
+
+
+def combine_cleaning_mode_value(parts: list[int]) -> int:
+    """Reassemble a packed 4/23 value from split_cleaning_mode_value."""
+    return (parts[2] << 16) | (parts[1] << 8) | parts[0]
+
+
+# Models with a self-washing base (mop pads are washed at the dock).
+# Tasshack never writes property 4/5 (water volume) on these models -
+# set_water_volume returns False - because mop water there is set
+# through the wetness level / the humidity byte of 4/23 instead. A 4/5
+# write reads back fine but may never reach the mop, so this client
+# refuses water writes on these models until that is verified on real
+# hardware. Water reads are unaffected.
+SELF_WASH_BASE_MODELS = {
+    "dreame.vacuum.r5025b",  # L40 Ultra Gen 2 (verified hardware)
+    "dreame.vacuum.r2492j",  # L40 Ultra
+    "dreame.vacuum.r2449a",  # X40 Ultra
+    "dreame.vacuum.r2532a",  # X50 Ultra
+}
+
+# Error codes, from Tasshack's DreameVacuumErrorCode (types.py).
+# Unknown codes are reported numerically, never guessed.
 ERROR_CODES = {
     0: "no_error", 1: "drop", 2: "cliff", 3: "bumper", 4: "gesture",
     5: "bumper_repeat", 6: "drop_repeat", 7: "optical_flow", 8: "dust_box",
@@ -719,25 +781,50 @@ ERROR_CODES = {
     13: "side_brush", 14: "fan", 15: "left_wheel", 16: "right_wheel",
     17: "turn_suffocate", 18: "forward_suffocate", 19: "charger_get",
     20: "battery_low", 21: "charge_fault", 22: "battery_percentage",
-    23: "heart", 24: "camera_occlusion", 25: "camera_fault",
-    26: "event_battery", 27: "forward_looking", 28: "gyro", 29: "wall",
-    30: "mop", 31: "mop_miss", 32: "mop_tangle", 33: "mop_lift",
-    34: "mop_pad", 35: "mop_pad_fall", 36: "water_tank", 37: "water_tank_full",
-    38: "water_tank_empty", 39: "water_tank_lid", 40: "clean_water_tank",
-    41: "dirty_water_tank", 42: "dirty_water_tank_full",
-    43: "dirty_water_tank_empty", 44: "filter", 45: "filter_blocked",
-    46: "filter_wet", 47: "main_brush", 48: "lds", 49: "lds_blocked",
-    50: "lds_laser", 51: "lds_motor", 52: "lds_pressure", 53: "lds_cover",
-    54: "lds_dirty", 55: "lds_error", 56: "dock", 57: "dock_disconnected",
-    58: "dock_error", 59: "dock_water", 60: "dock_dirty_water",
-    61: "dock_clean_water", 62: "dock_filter", 63: "dock_bag",
-    64: "dock_bag_full", 65: "dock_bag_missing", 66: "dock_brush",
-    67: "dock_mop", 68: "dock_mop_missing", 69: "dock_mop_dirty",
-    70: "dock_mop_wet", 71: "dock_drying", 72: "dock_heating",
-    73: "dock_cooling", 74: "dock_ventilation", 75: "dock_sensor",
-    76: "dock_camera", 77: "dock_lidar", 78: "dock_obstacle",
-    79: "dock_blocked", 80: "robot_stuck", 101: "bin_full",
-    117: "station_disconnected",
+    23: "heart", 24: "camera_occlusion",
+    25: "move", 26: "flow_shielding", 27: "infrared_shielding",
+    28: "charge_no_electric", 29: "battery_fault", 30: "fan_speed_error",
+    31: "leftwhell_speed", 32: "rightwhell_speed", 33: "bmi055_acce",
+    34: "bmi055_gyro", 35: "xv7001", 36: "left_magnet", 37: "right_magnet",
+    38: "flow_error", 39: "infrared_fault", 40: "camera_fault",
+    41: "strong_magnet", 42: "water_pump", 43: "rtc", 44: "auto_key_trig",
+    45: "p3v3", 46: "camera_idle", 47: "blocked", 48: "lds_error",
+    49: "lds_bumper", 50: "water_pump_2", 51: "filter_blocked",
+    54: "edge", 55: "carpet", 56: "laser", 57: "edge_2", 58: "ultrasonic",
+    59: "no_go_zone", 61: "route", 62: "route_2", 63: "blocked_2",
+    64: "blocked_3", 65: "restricted", 66: "restricted_2",
+    67: "restricted_3", 68: "remove_mop", 69: "mop_removed",
+    70: "mop_removed_2", 71: "mop_pad_stop_rotate",
+    72: "mop_pad_stop_rotate_2", 74: "mop_install_failed",
+    75: "low_battery_turn_off", 76: "dirty_tank_not_installed",
+    78: "robot_in_hidden_room", 79: "lds_failed_to_lift",
+    80: "robot_stuck", 81: "robot_stuck_repeat", 82: "slippery_floor",
+    84: "unknown_error", 85: "check_mop_install",
+    86: "dirty_water_tank_full", 88: "retractable_leg_stuck",
+    89: "internal_error", 90: "robot_stuck_2", 91: "robot_stuck_on_tables",
+    92: "robot_stuck_on_passage", 93: "robot_stuck_on_threshold",
+    94: "robot_stuck_on_low_lying_area", 95: "robot_stuck_on_ramp",
+    96: "robot_stuck_on_obstacle", 97: "robot_stuck_on_pet",
+    98: "robot_stuck_on_slippery_surface", 99: "robot_stuck_on_carpet",
+    101: "bin_full", 102: "bin_open", 103: "bin_open_2", 104: "bin_full_2",
+    105: "water_tank", 106: "dirty_water_tank", 107: "water_tank_dry",
+    108: "dirty_water_tank_2", 109: "dirty_water_tank_blocked",
+    110: "dirty_water_tank_pump", 111: "mop_pad", 112: "wet_mop_pad",
+    114: "clean_mop_pad", 116: "clean_tank_level",
+    117: "station_disconnected", 118: "dirty_tank_level",
+    119: "washboard_level", 120: "no_mop_in_station", 121: "dust_bag_full",
+    122: "unknown_warning", 123: "self_test_failed",
+    124: "washboard_not_working", 125: "drainage_failed",
+    126: "mop_not_detected", 127: "mop_holder_error", 128: "dock_error",
+    129: "wash_failed", 200: "robot_stuck_on_curtain",
+    201: "edge_mop_stop_rotate", 202: "edge_mop_detached",
+    203: "chassis_lift_malfunction", 207: "internal_error_2",
+    209: "mop_cover_error", 210: "roller_mop_error",
+    212: "robotic_arm_stopped", 213: "onboard_water_tank_empty",
+    214: "onboard_dirty_water_tank_full", 215: "mop_not_installed",
+    217: "lds_error_2", 218: "roller_mop_error_2",
+    222: "fluffing_roller_error", 223: "mop_cover_error_2",
+    224: "mop_cover_error_3",
 }
 
 
@@ -777,8 +864,9 @@ def parse_status(values: dict) -> dict:
         "suction": _reverse(SUCTION_LEVELS, values.get(P_SUCTION)),
         "water": _reverse(WATER_LEVELS, values.get(P_WATER)),
         # 4/26=1 means per-room customized settings govern. Otherwise
-        # 4/23 carries the mode in its low 2 bits (a 0x1400 capability
-        # mask may be OR'd in on some models).
+        # 4/23 carries the mode in its low 2 bits; on self-wash-base
+        # models the upper bytes pack the mop-wash area/time (byte 1)
+        # and mop humidity (byte 2) - see split_cleaning_mode_value.
         "cleaning_mode": (
             "customized" if values.get(P_CUSTOMIZED_CLEANING) == 1
             else _reverse(
@@ -884,6 +972,15 @@ def parse_rooms(map_json: dict) -> list[dict]:
             "index": info.get("index"),
         })
     rooms.sort(key=lambda room: (room["index"] is None, room["index"], room["id"]))
+    # Duplicate names (two preset-type bathrooms, say) get numbered in
+    # order, as Tasshack names them ("Bathroom", "Bathroom 2"), so a
+    # name always identifies exactly one room.
+    seen: dict[str, int] = {}
+    for room in rooms:
+        count = seen.get(room["name"], 0) + 1
+        seen[room["name"]] = count
+        if count > 1:
+            room["name"] = f"{room['name']} {count}"
     return rooms
 
 
@@ -940,6 +1037,35 @@ class Vacuum:
         self.did = chosen["did"]
         self.model = chosen["model"]
         self.name = chosen["name"]
+
+    def cleaning_mode_write_value(self, mode_key: str) -> int:
+        """4/23 value for a mode write, preserving the packed bytes.
+
+        Reads the current 4/23 first and keeps bytes 1-2 (mop-wash
+        area/time and mop humidity on self-wash-base models), changing
+        only the low mode bits. Falls back to the bare mode value when
+        the current value cannot be read.
+        """
+        current = self.cloud.get_properties(
+            self.did, [P_CLEANING_MODE]).get(P_CLEANING_MODE)
+        if isinstance(current, int):
+            parts = split_cleaning_mode_value(current)
+            parts[0] = CLEANING_MODES[mode_key]
+            return combine_cleaning_mode_value(parts)
+        return CLEANING_MODES[mode_key]
+
+    def ensure_water_write_supported(self) -> None:
+        """Refuse water writes on self-wash-base models (see
+        SELF_WASH_BASE_MODELS): a 4/5 write there may never reach the
+        mop, so reporting success would be a false confirmation."""
+        if self.model in SELF_WASH_BASE_MODELS:
+            raise DreameError(
+                f"water level writes are not supported on {self.model} "
+                "yet: it has a self-wash base, where Tasshack never "
+                "writes property 4/5 (mop water is set through the "
+                "wetness level / the humidity byte of 4/23 instead), "
+                "and 4/5 writes are unverified on this hardware. "
+                "Water level reads still work.")
 
     def status(self) -> dict:
         values = self.cloud.get_properties(self.did, STATUS_PROPS)
@@ -1122,19 +1248,24 @@ def run(argv: list[str]) -> dict:
         if args.command == "suction":
             prop, value = P_SUCTION, _choice(SUCTION_LEVELS, args.level, "suction")
         elif args.command == "water":
+            vacuum.ensure_water_write_supported()
             prop, value = P_WATER, _choice(WATER_LEVELS, args.level, "water")
         else:
             # Mirror the app: a plain mode writes both mode properties
             # and clears the customized flag; "customized" only sets
-            # the flag and leaves the mode properties untouched.
-            if args.mode == "customized":
+            # the flag and leaves the mode properties untouched. The
+            # 4/23 write preserves the packed upper bytes (mop-wash
+            # area/time, mop humidity) via cleaning_mode_write_value.
+            mode_key = args.mode.strip().lower()
+            if mode_key == "customized":
                 writes = [(P_CUSTOMIZED_CLEANING, 1)]
             else:
-                _choice(CLEANING_MODES, args.mode, "mode")  # validate
+                _choice(CLEANING_MODES, mode_key, "mode")  # validate
                 writes = [
-                    (P_CLEANING_MODE, CLEANING_MODES[args.mode]),
+                    (P_CLEANING_MODE,
+                     vacuum.cleaning_mode_write_value(mode_key)),
                     (P_CLEAN_MODE_SETTING,
-                     CLEAN_MODE_SETTING_VALUES[args.mode]),
+                     CLEAN_MODE_SETTING_VALUES[mode_key]),
                     (P_CUSTOMIZED_CLEANING, 0),
                 ]
             for prop, value in writes:
@@ -1156,6 +1287,8 @@ def run(argv: list[str]) -> dict:
         return result
 
     if args.command == "clean-rooms":
+        if args.water:
+            vacuum.ensure_water_write_supported()
         current = vacuum.status()
         suction = (_choice(SUCTION_LEVELS, args.suction, "suction")
                    if args.suction else

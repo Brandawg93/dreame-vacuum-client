@@ -2,8 +2,10 @@
 
 Standalone Python 3 client (standard library only, no pip installs) for
 controlling a Dreamehome-account robot vacuum through Dreame's cloud.
-See SKILL.md for what it can do and its limits. This file is the
-one-time setup.
+See the skill that drives it,
+[skills/gadget-dreame-vacuums/SKILL.md](https://github.com/facebookincubator/muse-gadget-sdk/blob/main/skills/gadget-dreame-vacuums/SKILL.md)
+in the muse-gadget-sdk repo, for what it can do and its limits. This
+file is the one-time setup.
 
 ## 1. Create a second Dreame account and share the vacuum to it
 
@@ -30,9 +32,11 @@ signed in anywhere else.
 
 The client reads `~/.config/dreame-vacuum/config.json` by default
 (override with `--config PATH`). Create it on the machine that will run
-the client, with owner-only permissions:
+the client, with owner-only permissions from the start (`umask 077`
+first, so the file is never briefly readable by other users):
 
 ```sh
+umask 077
 mkdir -p ~/.config/dreame-vacuum
 cat > ~/.config/dreame-vacuum/config.json <<'EOF'
 {
@@ -106,11 +110,18 @@ write command re-reads status and reports it as `status_after`; if that
 read fails, the change is reported as unconfirmed rather than assumed.
 
 Cleaning-mode encoding is verified on dreame.vacuum.r5025b (L40 Ultra
-Gen 2) only, and it differs from the enum community integrations
-document, so it may vary by model or firmware. Before trusting
+Gen 2) only. It matches Tasshack's mapping once its mop-pad-lifting
+swap of raw values 0 and 2 is accounted for (device-side 0=sweep-mop,
+2=sweep), but it may still vary by model or firmware. Before trusting
 `mode` writes on another model, set vacuum-only in the Dreamehome
 app and confirm `status` reports `"cleaning_mode": "sweep"`. If it
 reports anything else, do not use mode writes on that model.
+
+Water level writes are refused on self-wash-base models (L40/X40/X50
+class): Tasshack never writes property 4/5 on those models, so a 4/5
+write may never reach the mop. The client refuses rather than report
+a false success, until the write is verified on real hardware. Water
+level reads work on all models.
 
 ## Room names and the map IV
 
@@ -134,7 +145,7 @@ devices                      list devices bound to the account
 status                       state, battery, error, cleaning stats
 start | pause | dock | stop  movement commands (never auto-retried)
 suction <quiet|standard|strong|turbo>
-water <low|medium|high>      mop water level
+water <low|medium|high>      mop water level (refused on self-wash-base models)
 mode <sweep|mop|sweep-mop|mop-after-sweep|customized>
 rooms                        list rooms (segment id + name)
 clean-rooms <id-or-name>... [--repeat N] [--suction LEVEL] [--water LEVEL]
