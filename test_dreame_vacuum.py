@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Unit tests for dreame_vacuum.py. No network, no real credentials.
+
+Run: python3 -m unittest test_dreame_vacuum -v
+"""
+
+import base64
+import hashlib
+import json
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+import dreame_vacuum as dv
+
+
+class TestAes(unittest.TestCase):
+    def test_fips197_aes128(self):
+        cipher = dv._Aes(bytes(range(16)))
+        block = bytes.fromhex("00112233445566778899aabbccddeeff")
+        encrypted = cipher.encrypt_block(block)
+        self.assertEqual(encrypted.hex(), "69c4e0d86a7b0430d8cdb78070b4c55a")
+        self.assertEqual(cipher.decrypt_block(encrypted), block)
+
+    def test_fips197_aes256(self):
+        cipher = dv._Aes(bytes(range(32)))
+        block = bytes.fromhex("00112233445566778899aabbccddeeff")
+        encrypted = cipher.encrypt_block(block)
+        self.assertEqual(encrypted.hex(), "8ea2b7ca516745bfeafc49904b496089")
+        self.assertEqual(cipher.decrypt_block(encrypted), block)
+
+    def test_ecb_encrypt_pads(self):
+        out = dv.aes_ecb_encrypt(dv.CLIENT_KEY, b"us|en|US")
+        self.assertEqual(len(out), 16)
+        cipher = dv._Aes(dv.CLIENT_KEY)
+        self.assertEqual(dv._strip_pkcs7(cipher.decrypt_block(out)), b"us|en|US")
+
+    def test_cbc_decrypt_round_trip(self):
+        key = bytes(range(32))
+        iv = b"0123456789abcdef"
+        plain = dv._pkcs7_pad(b"hello dreame map payload, hello!")
+        cipher = dv._Aes(key)
+        encrypted = b""
+        prev = iv
+        for i in range(0, len(plain), 16):
+            block = bytes(p ^ q for p, q in zip(plain[i:i + 16], prev))
+            prev = cipher.encrypt_block(block)
+            encrypted += prev
+        self.assertEqual(dv._strip_pkcs7(dv.aes_cbc_decrypt(key, iv, encrypted)),
+                         b"hello dreame map payload, hello!")
+
+    def test_cbc_rejects_ragged_input(self):
+        with self.assertRaises(dv.DreameError):
+            dv.aes_cbc_decrypt(bytes(32), bytes(16), b"short")
+
+
+class TestSigningAndAuthHelpers(unittest.TestCase):
+    def test_password_hash_uses_salt(self):
+        expected = hashlib.md5(b"hunter2RAylYC%fmSKp7%Tq").hexdigest()
+        self.assertEqual(dv.password_hash("hunter2"), expected)
+
+    def test_region_header_round_trip(self):
+        header = dv.region_header("us", "en", "US")
+        cipher = dv._Aes(dv.CLIENT_KEY)
+        plain = dv._strip_pkcs7(cipher.decrypt_block(base64.b64decode(header)))
+        self.assertEqual(plain, b"us|en|US")
+
+    def test_splice_top_level(self):
+        params = {"did": "123", "id": 7, "data": {"method": "action",
+                                                  "params": {"siid": 2}}}
+        # Nested dict splices recursively; nested scalar values are JSON.
+        self.assertEqual(
+            dv._splice(params, True),
+            'data=[method="action"&params=[siid=2]]&did=123&id=7')
+
+    def test_splice_quirks(self):
+        # Nested lists are omitted; booleans/null/top-level lists splice
+        # in app-specific forms.
+        params = {"a": True, "b": None, "c": [1, 2],
+                  "d": {"e": [3], "f": "x"}}
+        self.assertEqual(dv._splice(params, True),
+                         'a=true&b=null&c=[1,2]&d=[f="x"]')
+
+    def test_sign_params(self):
+        signed = dv.sign_params({"did": "123"}, timestamp_ms=1700000000000)
+        base = "did=123" + "1700000000000" + dv.CLIENT_KEY.decode()
+        self.assertEqual(signed["sign"],
+                         hashlib.md5(base.encode()).hexdigest())
+        self.assertEqual(signed["timestamp"], 1700000000000)
+        self.assertEqual(signed["did"], "123")
+
+
+class TestStatusParsing(unittest.TestCase):
+    def test_parse_status(self):
+        values = {
+            dv.P_STATE: 6, dv.P_ERROR: 0, dv.P_BATTERY: 87,
+            dv.P_CHARGING: 1, dv.P_STATUS: 6, dv.P_CLEANING_TIME: 42,
+            dv.P_CLEANED_AREA: 31, dv.P_SUCTION: 2, dv.P_WATER: 3,
+            # 4/23=0 is sweep-mop in the r5025b-verified encoding.
+            dv.P_CLEANING_MODE: 0, dv.P_CUSTOMIZED_CLEANING: 0,
+            dv.P_PROGRESS: 55,
+        }
+        status = dv.parse_status(values)
+        self.assertEqual(status["state"], "charging")
+        self.assertEqual(status["battery_percent"], 87)
+        self.assertEqual(status["error"], None)
+        self.assertEqual(status["suction"], "strong")
+        self.assertEqual(status["water"], "high")
+        self.assertEqual(status["cleaning_mode"], "sweep-mop")
+        self.assertEqual(status["progress_percent"], 55)
+
+    def test_parse_status_unknown_codes_stay_numeric(self):
+        status = dv.parse_status({dv.P_STATE: 99, dv.P_ERROR: 555})
+        self.assertEqual(status["state"], "unknown_99")
+        self.assertEqual(status["error"], "unknown_555")
+        self.assertIsNone(status["battery_percent"])
+
+
+def make_map_payload(seg_inf, key=None, iv=None):
+    """Build a synthetic saved-map payload string like the cloud serves."""
+    width, height = 4, 3
+    header = bytearray(27)
+    header[19:21] = width.to_bytes(2, "little")
+    header[21:23] = height.to_bytes(2, "little")
+    pixels = bytes(width * height)
+    trailer = json.dumps({"seg_inf": seg_inf}).encode()
+    compressed = zlib.compress(bytes(header) + pixels + trailer)
+    if key:
+        aes_key = hashlib.sha256(key.encode()).hexdigest()[:32].encode()
+        cipher = dv._Aes(aes_key)
+        padded = dv._pkcs7_pad(compressed)
+        encrypted = b""
+        prev = iv.encode()
+        for i in range(0, len(padded), 16):
+            block = bytes(p ^ q for p, q in zip(padded[i:i + 16], prev))
+            prev = cipher.encrypt_block(block)
+            encrypted += prev
+        text = base64.urlsafe_b64encode(encrypted).decode()
+        return text + "," + key
+    return base64.urlsafe_b64encode(compressed).decode()
+
+
+SEG_INF = {
+    "1": {"nei_id": [2], "type": 1, "index": 0, "roomID": 100,
+          "name": base64.b64encode("Kitchen".encode()).decode()},
+    "2": {"nei_id": [1], "type": 2, "index": 1, "roomID": 101,
+          "name": base64.b64encode("Living Room".encode()).decode()},
+    "3": {"type": 0, "index": 2},
+}
+
+
+class TestMapParsing(unittest.TestCase):
+    def test_decode_unencrypted_map_and_rooms(self):
+        payload = make_map_payload(SEG_INF)
+        rooms = dv.parse_rooms(dv.decode_map_payload(payload, None))
+        self.assertEqual([r["id"] for r in rooms], [1, 2, 3])
+        self.assertEqual(rooms[0]["name"], "Kitchen")
+        self.assertEqual(rooms[1]["name"], "Living Room")
+        self.assertEqual(rooms[2]["name"], "Room 3")  # app default name
+
+    def test_decode_encrypted_map(self):
+        payload = make_map_payload(SEG_INF, key="mapkey123",
+                                   iv="0123456789abcdef")
+        rooms = dv.parse_rooms(
+            dv.decode_map_payload(payload, "0123456789abcdef"))
+        self.assertEqual(rooms[0]["name"], "Kitchen")
+
+    def test_encrypted_map_without_iv_explains(self):
+        payload = make_map_payload(SEG_INF, key="mapkey123",
+                                   iv="0123456789abcdef")
+        with self.assertRaisesRegex(dv.DreameError, "map_iv"):
+            dv.decode_map_payload(payload, None)
+
+    def test_wrong_iv_fails_clearly(self):
+        payload = make_map_payload(SEG_INF, key="mapkey123",
+                                   iv="0123456789abcdef")
+        with self.assertRaises(dv.DreameError):
+            dv.decode_map_payload(payload, "fedcba9876543210")
+
+    def test_segment_clean_payload(self):
+        payload = dv.build_segment_clean_payload([1, 2], repeat=2,
+                                                 suction=3, water=1)
+        self.assertEqual(payload, '{"selects":[[1,2,3,1,1],[2,2,3,1,1]]}')
+
+
+class FakeTransport:
+    """Captures requests, returns canned responses by URL suffix."""
+
+    def __init__(self, responses):
+        self.responses = responses  # list of (url_suffix, status, dict)
+        self.requests = []
+
+    def __call__(self, method, url, headers, body):
+        self.requests.append({"method": method, "url": url,
+                              "headers": headers, "body": body})
+        for suffix, status, payload in self.responses:
+            if url.endswith(suffix):
+                return status, json.dumps(payload).encode()
+        raise AssertionError(f"unexpected request {method} {url}")
+
+
+TOKEN_RESPONSE = {
+    "access_token": "tok-abc", "refresh_token": "ref-def",
+    "expires_in": 86400, "uid": "4242", "region": "us",
+    "country": "US", "lang": "en",
+}
+
+DEVICE_LIST_RESPONSE = {
+    "code": 0,
+    "data": {"page": {"records": [
+        {"did": "111", "model": "dreame.vacuum.r9999x",
+         "customName": "Downstairs", "master": False, "online": True,
+         "deviceInfo": {"displayName": "L40 Ultra Gen 2"}},
+        {"did": "222", "model": "dreame.humidifier.x1",
+         "customName": "", "master": True,
+         "deviceInfo": {"displayName": "Humidifier"}},
+    ]}},
+}
+
+
+class TestCloudClient(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.tmp.name) / "config.json"
+        self.config = {"username": "user@example.com", "password": "hunter2",
+                       "region": "us", "country": "US", "lang": "en"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_cloud(self, responses):
+        cloud = dv.DreameCloud(self.config, self.config_path)
+        transport = FakeTransport(responses)
+        cloud._http = transport
+        return cloud, transport
+
+    def test_login_and_device_list(self):
+        cloud, transport = self.make_cloud([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_DEVICE_LIST, 200, DEVICE_LIST_RESPONSE),
+        ])
+        devices = cloud.list_devices()
+        self.assertEqual(len(devices), 2)
+        self.assertEqual(devices[0]["name"], "Downstairs")
+        self.assertTrue(devices[0]["shared"])
+        self.assertEqual(devices[1]["name"], "Humidifier")
+        # Login form carries the salted hash, never the raw password.
+        login_body = transport.requests[0]["body"].decode()
+        self.assertIn("grant_type=password", login_body)
+        self.assertIn(dv.password_hash("hunter2"), login_body)
+        self.assertNotIn("hunter2", login_body.replace(
+            dv.password_hash("hunter2"), ""))
+        # Token cache written privately.
+        token_file = self.config_path.with_name("token.json")
+        self.assertTrue(token_file.exists())
+        self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+        # Device list call is authed and carries the region header.
+        headers = transport.requests[1]["headers"]
+        self.assertEqual(headers["Dreame-Auth"], "bearer tok-abc")
+        self.assertIn("Dreame-Rlc", headers)
+
+    def test_login_rejected(self):
+        cloud, _ = self.make_cloud([(dv.PATH_TOKEN, 401, {"code": 401})])
+        with self.assertRaisesRegex(dv.DreameError, "login rejected"):
+            cloud.login(force=True)
+
+    def test_get_properties_rpc_shape_and_parsing(self):
+        rpc_response = {"code": 0, "data": {"result": [
+            {"did": "111", "siid": 3, "piid": 1, "value": 87, "code": 0},
+            {"did": "111", "siid": 2, "piid": 1, "value": 6, "code": 0},
+            {"did": "111", "siid": 4, "piid": 63, "value": None, "code": -1},
+        ]}}
+        cloud, transport = self.make_cloud([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_SEND_COMMAND, 200, rpc_response),
+        ])
+        values = cloud.get_properties("111", [dv.P_BATTERY, dv.P_STATE,
+                                              dv.P_PROGRESS])
+        self.assertEqual(values, {(3, 1): 87, (2, 1): 6})
+        sent = json.loads(transport.requests[1]["body"])
+        self.assertEqual(sent["did"], "111")
+        self.assertEqual(sent["data"]["method"], "get_properties")
+        self.assertEqual(sent["data"]["params"][0],
+                         {"did": "111", "siid": 3, "piid": 1})
+        self.assertIn("sign", sent)
+        self.assertIn("timestamp", sent)
+
+    def test_action_rpc_shape(self):
+        cloud, transport = self.make_cloud([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_SEND_COMMAND, 200, {"code": 0, "data": {"result": {"code": 0}}}),
+        ])
+        cloud.action("111", *dv.A_START)
+        sent = json.loads(transport.requests[1]["body"])
+        self.assertEqual(sent["data"]["method"], "action")
+        self.assertEqual(sent["data"]["params"],
+                         {"did": "111", "siid": 2, "aiid": 1, "in": []})
+
+    def test_device_offline_error(self):
+        cloud, _ = self.make_cloud([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_SEND_COMMAND, 200, {"code": -1, "msg": "device offline"}),
+        ])
+        with self.assertRaisesRegex(dv.DreameError, "device offline"):
+            cloud.action("111", *dv.A_START)
+
+    def test_vacuum_resolution_picks_the_vacuum(self):
+        cloud, _ = self.make_cloud([
+            (dv.PATH_TOKEN, 200, TOKEN_RESPONSE),
+            (dv.PATH_DEVICE_LIST, 200, DEVICE_LIST_RESPONSE),
+        ])
+        vacuum = dv.Vacuum(cloud, self.config)
+        vacuum.resolve()
+        self.assertEqual(vacuum.did, "111")
+        self.assertEqual(vacuum.model, "dreame.vacuum.r9999x")
+
+
+class TestConfig(unittest.TestCase):
+    def test_missing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(dv.DreameError, "not found"):
+                dv.load_config(Path(tmp) / "nope.json")
+
+    def test_config_defaults_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(
+                {"username": "u", "password": "p", "region": "eu"}))
+            config = dv.load_config(path)
+            self.assertEqual(config["region"], "eu")
+            self.assertEqual(config["country"], "EU")
+            path.write_text(json.dumps(
+                {"username": "u", "password": "p", "region": "xx"}))
+            with self.assertRaises(dv.DreameError):
+                dv.load_config(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
