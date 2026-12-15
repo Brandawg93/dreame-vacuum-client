@@ -436,5 +436,159 @@ class TestConfig(unittest.TestCase):
                 dv.load_config(path)
 
 
+class StubCloud:
+    """Minimal cloud stand-in for Vacuum-level tests: canned property
+    reads, recorded writes, optional per-property write rejection."""
+
+    def __init__(self, props=None, reject=()):
+        self.props = dict(props or {})
+        self.reject = set(reject)
+        self.writes = []
+
+    def get_properties(self, did, props):
+        return {p: self.props[p] for p in props if p in self.props}
+
+    def set_property(self, did, siid, piid, value):
+        if (siid, piid) in self.reject:
+            raise dv.DreameError(
+                f"set property {siid}/{piid} rejected by the device "
+                "with code -1")
+        self.writes.append((siid, piid, value))
+        return [{"code": 0}]
+
+
+def make_vacuum(cloud, model="dreame.vacuum.r9999x"):
+    vacuum = dv.Vacuum(cloud, {"username": "u", "password": "p"})
+    vacuum.did = "111"
+    vacuum.model = model
+    return vacuum
+
+
+class TestModeWriteSafety(unittest.TestCase):
+    def test_mode_refused_without_writes_when_4_23_unreadable(self):
+        # The 4/23 read returns nothing (cloud dropped the entry):
+        # mode mop must make no writes and fail (the CLI prints
+        # "ok": false for the raised error).
+        cloud = StubCloud(props={})
+        vacuum = make_vacuum(cloud)
+        with self.assertRaisesRegex(dv.DreameError, "No changes were made"):
+            vacuum.set_cleaning_mode("mop")
+        self.assertEqual(cloud.writes, [])
+
+    def test_partial_mode_change_is_reported(self):
+        # 4/23 write lands (packed bytes preserved: 0x1402 -> 0x1401),
+        # the companion 2/6 write is rejected: the result must report
+        # a partial change with a status read-back, not a plain ok.
+        cloud = StubCloud(
+            props={dv.P_CLEANING_MODE: 0x1402, dv.P_STATE: 2,
+                   dv.P_BATTERY: 90},
+            reject={dv.P_CLEAN_MODE_SETTING})
+        vacuum = make_vacuum(cloud)
+        result = vacuum.set_cleaning_mode("mop")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["completed_writes"],
+                         ["cleaning mode (4/23)"])
+        self.assertEqual(cloud.writes, [(4, 23, 0x1401)])
+        self.assertIsNotNone(result["status_after"])
+        self.assertEqual(result["status_after"]["battery_percent"], 90)
+
+    def test_full_mode_change_ok(self):
+        cloud = StubCloud(props={dv.P_CLEANING_MODE: 0x1402})
+        vacuum = make_vacuum(cloud)
+        result = vacuum.set_cleaning_mode("sweep")
+        self.assertTrue(result["ok"])
+        self.assertEqual(cloud.writes, [(4, 23, 0x1402), (2, 6, 1),
+                                        (4, 26, 0)])
+
+
+class TestSelfWashDetection(unittest.TestCase):
+    def test_unlisted_model_with_4_25_refuses_water(self):
+        # Reviewer's case: an X50 Ultra variant missing from
+        # SELF_WASH_BASE_MODELS, detected via property 4/25.
+        cloud = StubCloud(props={dv.P_SELF_WASH_BASE: 1})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r2532h")
+        self.assertTrue(vacuum.has_self_wash_base())
+        with self.assertRaisesRegex(dv.DreameError, "self-wash base"):
+            vacuum.ensure_water_write_supported()
+        self.assertEqual(cloud.writes, [])
+
+    def test_listed_model_detected_without_4_25(self):
+        # The model list remains a fallback signal when 4/25 cannot
+        # be read.
+        cloud = StubCloud(props={})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r5025b")
+        self.assertTrue(vacuum.has_self_wash_base())
+        with self.assertRaisesRegex(dv.DreameError, "self-wash base"):
+            vacuum.ensure_water_write_supported()
+
+    def test_plain_model_allows_water(self):
+        cloud = StubCloud(props={})
+        vacuum = make_vacuum(cloud)
+        self.assertFalse(vacuum.has_self_wash_base())
+        vacuum.ensure_water_write_supported()  # no raise
+
+    def test_water_read_marked_unverified_on_self_wash_base(self):
+        status = dv.parse_status({dv.P_WATER: 2, dv.P_SELF_WASH_BASE: 1})
+        self.assertTrue(status["self_wash_base"])
+        self.assertIsNone(status["water"])
+        self.assertTrue(status["water_unverified"])
+        status = dv.parse_status({dv.P_WATER: 2})
+        self.assertEqual(status["water"], "medium")
+        self.assertNotIn("water_unverified", status)
+        self.assertNotIn("self_wash_base", status)
+
+
+class TestLoginErrorNoLeak(unittest.TestCase):
+    def test_refresh_token_not_in_login_error(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config_path = Path(tmp.name) / "config.json"
+        config = {"username": "user@example.com", "password": "hunter2",
+                  "region": "us", "country": "US", "lang": "en"}
+        cloud = dv.DreameCloud(config, config_path)
+        cloud._http = FakeTransport([
+            (dv.PATH_TOKEN, 200, {"refresh_token": "ref-secret-xyz",
+                                  "expires_in": 3600}),
+        ])
+        with self.assertRaises(dv.DreameError) as ctx:
+            cloud.login(force=True)
+        self.assertNotIn("ref-secret-xyz", str(ctx.exception))
+        # Keys are fine to report; values are not.
+        self.assertIn("refresh_token", str(ctx.exception))
+
+
+class MapStubCloud(StubCloud):
+    def __init__(self, wrapper):
+        super().__init__(props={
+            dv.P_MAP_LIST: json.dumps({"object_name": "mapfile"})})
+        self.wrapper = wrapper
+
+    def get_file_url(self, did, model, filename):
+        return "https://example.invalid/map"
+
+    def download(self, url):
+        return json.dumps(self.wrapper).encode()
+
+
+class TestSavedMapSelection(unittest.TestCase):
+    def wrapper(self, curr_id):
+        return {"mapstr": [
+            {"id": 1, "map": make_map_payload(SEG_INF)},
+            {"id": 2, "map": make_map_payload(SEG_INF)},
+        ], "curr_id": curr_id}
+
+    def test_curr_id_type_mismatch_still_matches(self):
+        # ids are ints, curr_id arrives as a string: compare as strings.
+        vacuum = make_vacuum(MapStubCloud(self.wrapper("2")))
+        map_json = vacuum._saved_map_json()
+        self.assertIn("seg_inf", map_json)
+
+    def test_no_matching_map_refuses(self):
+        vacuum = make_vacuum(MapStubCloud(self.wrapper(3)))
+        with self.assertRaisesRegex(dv.DreameError, "no map matching"):
+            vacuum._saved_map_json()
+
+
 if __name__ == "__main__":
     unittest.main()

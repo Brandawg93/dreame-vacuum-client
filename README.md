@@ -117,11 +117,16 @@ swap of raw values 0 and 2 is accounted for (device-side 0=sweep-mop,
 app and confirm `status` reports `"cleaning_mode": "sweep"`. If it
 reports anything else, do not use mode writes on that model.
 
-Water level writes are refused on self-wash-base models (L40/X40/X50
-class): Tasshack never writes property 4/5 on those models, so a 4/5
-write may never reach the mop. The client refuses rather than report
-a false success, until the write is verified on real hardware. Water
-level reads work on all models.
+Water level writes are refused on self-wash-base models: Tasshack
+never writes property 4/5 on those models, so a 4/5 write may never
+reach the mop. The client refuses rather than report a false success,
+until the write is verified on real hardware. Self-wash bases are
+detected by property 4/25 (present only on those models), with a
+known-model list (L40/X40/X50 class) as a fallback, so unlisted
+variants are covered too. Water level reads work on all models, but
+on self-wash bases `status` reports the level as unverified
+(`"water": null, "water_unverified": true`), since 4/5 does not
+govern the mop there.
 
 ## Room names and the map IV
 

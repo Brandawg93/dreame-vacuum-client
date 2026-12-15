@@ -416,7 +416,6 @@ class DreameCloud:
             "Dreame-Meta": APP_META,
             "Dreame-Rlc": region_header(self.region, self.lang, self.country),
             "User-Agent": USER_AGENT,
-            "Accept-Encoding": "gzip",
             "Content-Type": content_type,
         }
         if authed and self._access_token:
@@ -509,8 +508,15 @@ class DreameCloud:
     def _accept_token(self, payload: dict) -> None:
         self._access_token = payload.get("access_token")
         if not self._access_token:
-            raise DreameError(f"login response had no access_token: "
-                              f"{json.dumps(payload)[:300]}")
+            # Never echo the reply body here: it can carry a
+            # refresh_token, which would leak into the command output.
+            # Keys and an error code are enough to diagnose with.
+            detail = f"keys: {', '.join(sorted(payload)) or 'none'}"
+            code = payload.get("error", payload.get("code"))
+            if isinstance(code, (str, int)):
+                detail += f"; error/code: {code}"
+            raise DreameError(
+                f"login response had no access_token ({detail})")
         self._refresh_token = payload.get("refresh_token", self._refresh_token)
         expires_in = payload.get("expires_in")
         self._expires_at = time.time() + float(expires_in) if expires_in else 0.0
@@ -670,8 +676,7 @@ class DreameCloud:
 
     def download(self, url: str) -> bytes:
         status, content = self._http("GET", url,
-                                     {"User-Agent": USER_AGENT,
-                                      "Accept-Encoding": "gzip"}, None)
+                                     {"User-Agent": USER_AGENT}, None)
         if status != 200:
             raise DreameError(f"map download failed: HTTP {status}")
         return content
@@ -695,6 +700,9 @@ P_CLEANING_MODE = (4, 23)  # cleaning mode (low 2 bits); upper bytes pack
 # mop-wash area/time (byte 1) and mop humidity (byte 2) on self-wash bases
 P_CLEAN_MODE_SETTING = (2, 6)  # companion mode property, different encoding
 P_CUSTOMIZED_CLEANING = (4, 26)  # 1 = per-room customized settings govern
+P_SELF_WASH_BASE = (4, 25)  # self-wash-base status; the property exists
+# only on models with a mop-washing base (Tasshack SELF_WASH_BASE_STATUS),
+# so its presence is the class-wide self-wash detection signal
 P_PROGRESS = (4, 63)
 P_MAP_LIST = (6, 8)  # saved-map cloud file reference {object_name, md5}
 
@@ -758,13 +766,17 @@ def combine_cleaning_mode_value(parts: list[int]) -> int:
     return (parts[2] << 16) | (parts[1] << 8) | parts[0]
 
 
-# Models with a self-washing base (mop pads are washed at the dock).
-# Tasshack never writes property 4/5 (water volume) on these models -
-# set_water_volume returns False - because mop water there is set
-# through the wetness level / the humidity byte of 4/23 instead. A 4/5
-# write reads back fine but may never reach the mop, so this client
-# refuses water writes on these models until that is verified on real
-# hardware. Water reads are unaffected.
+# Models known to have a self-washing base (mop pads are washed at the
+# dock). Tasshack never writes property 4/5 (water volume) on these
+# models - set_water_volume returns False - because mop water there is
+# set through the wetness level / the humidity byte of 4/23 instead. A
+# 4/5 write reads back fine but may never reach the mop, so this client
+# refuses water writes on self-wash-base models until that is verified
+# on real hardware. Detection is NOT limited to this list: any model
+# exposing property 4/25 counts as a self-wash base (see
+# Vacuum.has_self_wash_base); this list is the fallback for models
+# whose 4/25 read is unavailable. Water reads still work but are
+# marked unverified on self-wash bases (see parse_status).
 SELF_WASH_BASE_MODELS = {
     "dreame.vacuum.r5025b",  # L40 Ultra Gen 2 (verified hardware)
     "dreame.vacuum.r2492j",  # L40 Ultra
@@ -844,14 +856,14 @@ def _reverse(table: dict, code) -> str | None:
 STATUS_PROPS = [P_STATE, P_ERROR, P_BATTERY, P_CHARGING, P_STATUS,
                 P_CLEANING_TIME, P_CLEANED_AREA, P_SUCTION, P_WATER,
                 P_CLEANING_MODE, P_CLEAN_MODE_SETTING,
-                P_CUSTOMIZED_CLEANING, P_PROGRESS]
+                P_CUSTOMIZED_CLEANING, P_SELF_WASH_BASE, P_PROGRESS]
 
 
 def parse_status(values: dict) -> dict:
     """Turn raw {(siid, piid): value} properties into a status dict."""
     state = values.get(P_STATE)
     error = values.get(P_ERROR)
-    return {
+    result = {
         "state": _name_for(DEVICE_STATES, state),
         "state_code": state,
         "task_status": _name_for(TASK_STATUSES, values.get(P_STATUS)),
@@ -876,6 +888,15 @@ def parse_status(values: dict) -> dict:
                 else None)),
         "progress_percent": values.get(P_PROGRESS),
     }
+    if P_SELF_WASH_BASE in values:
+        # Self-wash base detected (4/25 present): mop water there is
+        # not governed by 4/5, so the water read-back above may not
+        # reflect what actually reaches the mop. Report the level as
+        # unverified instead of as a trusted value.
+        result["self_wash_base"] = True
+        result["water"] = None
+        result["water_unverified"] = True
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -1043,29 +1064,98 @@ class Vacuum:
 
         Reads the current 4/23 first and keeps bytes 1-2 (mop-wash
         area/time and mop humidity on self-wash-base models), changing
-        only the low mode bits. Falls back to the bare mode value when
-        the current value cannot be read.
+        only the low mode bits. Refuses when the current value cannot
+        be read: writing the bare mode value would zero bytes 1-2, so
+        no write is made at all in that case.
         """
         current = self.cloud.get_properties(
             self.did, [P_CLEANING_MODE]).get(P_CLEANING_MODE)
-        if isinstance(current, int):
-            parts = split_cleaning_mode_value(current)
-            parts[0] = CLEANING_MODES[mode_key]
-            return combine_cleaning_mode_value(parts)
-        return CLEANING_MODES[mode_key]
+        if not isinstance(current, int) or isinstance(current, bool):
+            raise DreameError(
+                "cannot change the cleaning mode: the vacuum did not "
+                "return its current packed cleaning-mode value (4/23), "
+                "and writing without it would zero the mop-wash "
+                "frequency and mop humidity bytes packed into that "
+                "property on self-wash-base models. No changes were "
+                "made; try again, and check the vacuum in the "
+                "Dreamehome app if it persists.")
+        parts = split_cleaning_mode_value(current)
+        parts[0] = CLEANING_MODES[mode_key]
+        return combine_cleaning_mode_value(parts)
+
+    def set_cleaning_mode(self, mode_key: str) -> dict:
+        """Apply a cleaning-mode change, mirroring the app.
+
+        A plain mode writes 4/23 (packed bytes preserved), the
+        companion 2/6, and clears the customized flag (4/26);
+        "customized" only sets 4/26 and leaves the mode properties
+        untouched. The writes are separate RPCs, so a failure partway
+        through is reported as a partial change with a fresh status
+        read-back, never as a plain success or a bare error.
+        """
+        if mode_key == "customized":
+            self.cloud.set_property(self.did, *P_CUSTOMIZED_CLEANING, 1)
+            return {"ok": True, "completed_writes": ["customized flag (4/26)"]}
+        _choice(CLEANING_MODES, mode_key, "mode")  # validate
+        writes = [
+            (P_CLEANING_MODE,
+             self.cleaning_mode_write_value(mode_key),
+             "cleaning mode (4/23)"),
+            (P_CLEAN_MODE_SETTING,
+             CLEAN_MODE_SETTING_VALUES[mode_key],
+             "clean mode setting (2/6)"),
+            (P_CUSTOMIZED_CLEANING, 0, "customized flag (4/26)"),
+        ]
+        applied = []
+        failed_label = None
+        try:
+            for (siid, piid), value, label in writes:
+                failed_label = label
+                self.cloud.set_property(self.did, siid, piid, value)
+                applied.append(label)
+        except DreameError as exc:
+            if not applied:
+                raise  # nothing changed; the plain error is accurate
+            result = {"ok": False, "partial": True,
+                      "completed_writes": applied,
+                      "failed_write": failed_label,
+                      "error": str(exc), "status_after": None}
+            try:
+                result["status_after"] = self.status()
+            except DreameError as status_exc:
+                result["verify_error"] = str(status_exc)
+            return result
+        return {"ok": True, "completed_writes": applied}
+
+    def has_self_wash_base(self) -> bool:
+        """Whether this vacuum has a mop self-washing base.
+
+        Two signals, either is enough: the model is in
+        SELF_WASH_BASE_MODELS, or the device exposes property 4/25
+        (Tasshack's SELF_WASH_BASE_STATUS), which exists only on
+        self-wash-base models - that catches variants missing from
+        the list, such as other X50 Ultra model strings.
+        """
+        if self.model in SELF_WASH_BASE_MODELS:
+            return True
+        if self.cloud is None or not self.did:
+            return False
+        values = self.cloud.get_properties(self.did, [P_SELF_WASH_BASE])
+        return P_SELF_WASH_BASE in values
 
     def ensure_water_write_supported(self) -> None:
         """Refuse water writes on self-wash-base models (see
-        SELF_WASH_BASE_MODELS): a 4/5 write there may never reach the
+        has_self_wash_base): a 4/5 write there may never reach the
         mop, so reporting success would be a false confirmation."""
-        if self.model in SELF_WASH_BASE_MODELS:
+        if self.has_self_wash_base():
             raise DreameError(
                 f"water level writes are not supported on {self.model} "
                 "yet: it has a self-wash base, where Tasshack never "
                 "writes property 4/5 (mop water is set through the "
                 "wetness level / the humidity byte of 4/23 instead), "
                 "and 4/5 writes are unverified on this hardware. "
-                "Water level reads still work.")
+                "Water level reads still work but are marked "
+                "unverified on self-wash bases.")
 
     def status(self) -> dict:
         values = self.cloud.get_properties(self.did, STATUS_PROPS)
@@ -1118,8 +1208,24 @@ class Vacuum:
             if not entries:
                 return None
             curr_id = wrapper.get("curr_id")
-            entry = next((e for e in entries if e.get("id") == curr_id),
-                         entries[0])
+            # Map ids and curr_id do not always share a type (int vs
+            # string), so compare as strings. When no entry matches,
+            # refuse rather than fall back to the first map: listing
+            # another floor's rooms would send cleans to the wrong
+            # segments.
+            entry = next(
+                (e for e in entries if str(e.get("id")) == str(curr_id)),
+                None)
+            if entry is None:
+                if curr_id is None and len(entries) == 1:
+                    entry = entries[0]
+                else:
+                    raise DreameError(
+                        f"the saved-map list has no map matching the "
+                        f"current map id {curr_id!r}; refusing to list "
+                        "rooms from a different map. Make the current "
+                        "map the active one in the Dreamehome app and "
+                        "try again.")
             return decode_map_payload(entry["map"],
                                       self.config.get("map_iv"))
         return decode_map_payload(payload_text, self.config.get("map_iv"))
@@ -1251,26 +1357,23 @@ def run(argv: list[str]) -> dict:
             vacuum.ensure_water_write_supported()
             prop, value = P_WATER, _choice(WATER_LEVELS, args.level, "water")
         else:
-            # Mirror the app: a plain mode writes both mode properties
-            # and clears the customized flag; "customized" only sets
-            # the flag and leaves the mode properties untouched. The
-            # 4/23 write preserves the packed upper bytes (mop-wash
-            # area/time, mop humidity) via cleaning_mode_write_value.
+            # The write sequence (packed-byte preservation, partial
+            # change reporting) lives in Vacuum.set_cleaning_mode.
             mode_key = args.mode.strip().lower()
-            if mode_key == "customized":
-                writes = [(P_CUSTOMIZED_CLEANING, 1)]
-            else:
+            if mode_key != "customized":
                 _choice(CLEANING_MODES, mode_key, "mode")  # validate
-                writes = [
-                    (P_CLEANING_MODE,
-                     vacuum.cleaning_mode_write_value(mode_key)),
-                    (P_CLEAN_MODE_SETTING,
-                     CLEAN_MODE_SETTING_VALUES[mode_key]),
-                    (P_CUSTOMIZED_CLEANING, 0),
-                ]
-            for prop, value in writes:
-                cloud.set_property(vacuum.did, prop[0], prop[1], value)
-            result = {"ok": True, "command": args.command, "did": vacuum.did}
+            outcome = vacuum.set_cleaning_mode(mode_key)
+            result = {"ok": outcome["ok"], "command": args.command,
+                      "did": vacuum.did}
+            if outcome.get("partial"):
+                result["partial"] = True
+                result["completed_writes"] = outcome["completed_writes"]
+                result["failed_write"] = outcome["failed_write"]
+                result["error"] = outcome["error"]
+                result["status_after"] = outcome["status_after"]
+                if outcome.get("verify_error"):
+                    result["verify_error"] = outcome["verify_error"]
+                return result
             try:
                 result["status_after"] = vacuum.status()
             except DreameError as exc:
@@ -1293,9 +1396,23 @@ def run(argv: list[str]) -> dict:
         suction = (_choice(SUCTION_LEVELS, args.suction, "suction")
                    if args.suction else
                    SUCTION_LEVELS.get(current["suction"], 1))
-        water = (_choice(WATER_LEVELS, args.water, "water")
-                 if args.water else
-                 WATER_LEVELS.get(current["water"], 2))
+        if args.water:
+            water = _choice(WATER_LEVELS, args.water, "water")
+        else:
+            # Reuse the vacuum's current raw 4/5 value in the per-room
+            # settings (read raw: status reports water as unverified,
+            # i.e. null, on self-wash-base models). Never default to
+            # medium when the current value cannot be read.
+            raw_water = cloud.get_properties(
+                vacuum.did, [P_WATER]).get(P_WATER)
+            if raw_water in WATER_LEVELS.values():
+                water = raw_water
+            else:
+                raise DreameError(
+                    "could not read the vacuum's current water level "
+                    "(4/5), so no level was guessed for the clean. "
+                    "Check the vacuum in the Dreamehome app and try "
+                    "again.")
         wanted_ids = []
         names_needed = []
         for token in args.rooms:
@@ -1341,7 +1458,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
     print(json.dumps(result, indent=2))
-    return 0
+    # A partial change (e.g. a mode write sequence that stopped
+    # partway) is a failure exit even though it returns a result body.
+    return 1 if result.get("partial") else 0
 
 
 if __name__ == "__main__":
