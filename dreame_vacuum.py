@@ -699,6 +699,12 @@ P_WATER = (4, 5)
 P_CLEANING_MODE = (4, 23)  # cleaning mode (low 2 bits); upper bytes pack
 # mop-wash area/time (byte 1) and mop humidity (byte 2) on self-wash bases
 P_CLEAN_MODE_SETTING = (2, 6)  # companion mode property, different encoding
+P_WETNESS_BUCKET = (2, 8)  # mop wetness as a 1-3 bucket (low/medium/high)
+# on self-wash-base models; verified on dreame.vacuum.r5025b by stepping
+# the Dreamehome app's Mop Wetness slider (1-32) and diffing properties:
+# slider 1 -> 1, ~8 -> 2, 16 -> 3, 32 -> 3. Raw 4/5 did not track the
+# slider at all, so this property, not 4/5, is the water-level source
+# for clean-rooms on self-wash-base models.
 P_CUSTOMIZED_CLEANING = (4, 26)  # 1 = per-room customized settings govern
 P_SELF_WASH_BASE = (4, 25)  # self-wash-base status; the property exists
 # only on models with a mop-washing base (Tasshack SELF_WASH_BASE_STATUS),
@@ -769,7 +775,7 @@ def combine_cleaning_mode_value(parts: list[int]) -> int:
 # Models known to have a self-washing base (mop pads are washed at the
 # dock). Tasshack never writes property 4/5 (water volume) on these
 # models - set_water_volume returns False - because mop water there is
-# set through the wetness level / the humidity byte of 4/23 instead. A
+# set through the wetness level (property 2/8) instead. A
 # 4/5 write reads back fine but may never reach the mop, so this client
 # refuses water writes on self-wash-base models until that is verified
 # on real hardware. Detection is NOT limited to this list: any model
@@ -1152,10 +1158,71 @@ class Vacuum:
                 f"water level writes are not supported on {self.model} "
                 "yet: it has a self-wash base, where Tasshack never "
                 "writes property 4/5 (mop water is set through the "
-                "wetness level / the humidity byte of 4/23 instead), "
+                "wetness level (property 2/8) instead), "
                 "and 4/5 writes are unverified on this hardware. "
                 "Water level reads still work but are marked "
                 "unverified on self-wash bases.")
+
+    def segment_clean_suction(self, explicit_level: str | None,
+                              current: dict) -> int:
+        """Suction value for a clean-rooms selects row.
+
+        An explicit level wins. Without one, the current suction is
+        reused; when the status read did not return one, refuse
+        instead of silently defaulting to standard.
+        """
+        if explicit_level:
+            return _choice(SUCTION_LEVELS, explicit_level, "suction")
+        level = current.get("suction")
+        if level in SUCTION_LEVELS:
+            return SUCTION_LEVELS[level]
+        raise DreameError(
+            "cannot read the current suction level, and clean-rooms "
+            "will not default it to standard. No clean was started. "
+            "Check the vacuum is online and try again, or pass "
+            "--suction explicitly.")
+
+    def segment_clean_water(self, explicit_level: str | None,
+                            current: dict) -> int:
+        """Water value for a clean-rooms selects row.
+
+        An explicit level is refused on self-wash bases, like the
+        water command. Without one, the clean keeps the vacuum's
+        current setting: on self-wash bases that is the wetness
+        bucket (property 2/8, verified on r5025b), because raw 4/5
+        does not track the wetness setting there; on other models it
+        is the current raw 4/5 value. The selects row always carries
+        a water field, and defaulting it to medium would silently
+        change the setting, so when the current value cannot be read
+        (or is outside 1-3), refuse instead of guessing.
+        """
+        if explicit_level:
+            self.ensure_water_write_supported()
+            return _choice(WATER_LEVELS, explicit_level, "water")
+        if (current.get("self_wash_base")
+                or self.model in SELF_WASH_BASE_MODELS):
+            raw = self.cloud.get_properties(
+                self.did, [P_WETNESS_BUCKET]).get(P_WETNESS_BUCKET)
+            if (isinstance(raw, int) and not isinstance(raw, bool)
+                    and raw in WATER_LEVELS.values()):
+                return raw
+            raise DreameError(
+                "cannot read the current mop wetness level "
+                "(property 2/8), and clean-rooms will not default "
+                "it to medium. No clean was started. Check the "
+                "vacuum is online and try again; on this "
+                "self-wash-base model --water cannot be used to "
+                "override.")
+        raw = self.cloud.get_properties(
+            self.did, [P_WATER]).get(P_WATER)
+        if (isinstance(raw, int) and not isinstance(raw, bool)
+                and raw in WATER_LEVELS.values()):
+            return raw
+        raise DreameError(
+            "could not read the vacuum's current water level "
+            "(4/5), so no level was guessed for the clean. "
+            "Check the vacuum in the Dreamehome app and try "
+            "again.")
 
     def status(self) -> dict:
         values = self.cloud.get_properties(self.did, STATUS_PROPS)
@@ -1393,26 +1460,12 @@ def run(argv: list[str]) -> dict:
         if args.water:
             vacuum.ensure_water_write_supported()
         current = vacuum.status()
-        suction = (_choice(SUCTION_LEVELS, args.suction, "suction")
-                   if args.suction else
-                   SUCTION_LEVELS.get(current["suction"], 1))
-        if args.water:
-            water = _choice(WATER_LEVELS, args.water, "water")
-        else:
-            # Reuse the vacuum's current raw 4/5 value in the per-room
-            # settings (read raw: status reports water as unverified,
-            # i.e. null, on self-wash-base models). Never default to
-            # medium when the current value cannot be read.
-            raw_water = cloud.get_properties(
-                vacuum.did, [P_WATER]).get(P_WATER)
-            if raw_water in WATER_LEVELS.values():
-                water = raw_water
-            else:
-                raise DreameError(
-                    "could not read the vacuum's current water level "
-                    "(4/5), so no level was guessed for the clean. "
-                    "Check the vacuum in the Dreamehome app and try "
-                    "again.")
+        # Both helpers refuse rather than guess when the current
+        # level cannot be read: suction never defaults to standard,
+        # water never defaults to medium. On self-wash bases the
+        # water level comes from the wetness bucket (2/8), not 4/5.
+        suction = vacuum.segment_clean_suction(args.suction, current)
+        water = vacuum.segment_clean_water(args.water, current)
         wanted_ids = []
         names_needed = []
         for token in args.rooms:

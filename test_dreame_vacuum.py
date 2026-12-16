@@ -539,6 +539,78 @@ class TestSelfWashDetection(unittest.TestCase):
         self.assertNotIn("self_wash_base", status)
 
 
+class TestCleanRoomsLevels(unittest.TestCase):
+    def test_suction_keeps_current_not_standard(self):
+        vacuum = make_vacuum(StubCloud())
+        self.assertEqual(
+            vacuum.segment_clean_suction(None, {"suction": "turbo"}), 3)
+
+    def test_suction_unknown_refuses_no_standard_default(self):
+        vacuum = make_vacuum(StubCloud())
+        with self.assertRaisesRegex(dv.DreameError, "will not default"):
+            vacuum.segment_clean_suction(None, {"suction": None})
+
+    def test_suction_explicit_wins_when_current_unknown(self):
+        vacuum = make_vacuum(StubCloud())
+        self.assertEqual(
+            vacuum.segment_clean_suction("quiet", {"suction": None}), 0)
+
+    def test_water_self_wash_uses_wetness_bucket_not_4_5(self):
+        # Self-wash base (4/25 present on an unlisted model): the
+        # selects-row water level comes from the 2/8 wetness bucket,
+        # even though raw 4/5 reads a different value.
+        cloud = StubCloud(props={dv.P_SELF_WASH_BASE: 0,
+                                 dv.P_WETNESS_BUCKET: 3,
+                                 dv.P_WATER: 1})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r2532h")
+        current = dv.parse_status({dv.P_SELF_WASH_BASE: 0})
+        self.assertEqual(
+            vacuum.segment_clean_water(None, current), 3)
+
+    def test_water_self_wash_unreadable_bucket_refuses_no_writes(self):
+        cloud = StubCloud(props={dv.P_SELF_WASH_BASE: 0,
+                                 dv.P_WATER: 2})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r2532h")
+        current = dv.parse_status({dv.P_SELF_WASH_BASE: 0})
+        with self.assertRaisesRegex(dv.DreameError, "will not default"):
+            vacuum.segment_clean_water(None, current)
+        self.assertEqual(cloud.writes, [])
+
+    def test_water_self_wash_out_of_range_bucket_refuses(self):
+        cloud = StubCloud(props={dv.P_SELF_WASH_BASE: 0,
+                                 dv.P_WETNESS_BUCKET: 7})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r2532h")
+        current = dv.parse_status({dv.P_SELF_WASH_BASE: 0})
+        with self.assertRaisesRegex(dv.DreameError, "will not default"):
+            vacuum.segment_clean_water(None, current)
+        self.assertEqual(cloud.writes, [])
+
+    def test_water_explicit_overrides_on_plain_model(self):
+        cloud = StubCloud(props={dv.P_WATER: 1})
+        vacuum = make_vacuum(cloud)
+        self.assertEqual(
+            vacuum.segment_clean_water("high", {}), 3)
+
+    def test_water_explicit_refused_on_self_wash(self):
+        cloud = StubCloud(props={dv.P_SELF_WASH_BASE: 1})
+        vacuum = make_vacuum(cloud, model="dreame.vacuum.r2532h")
+        current = dv.parse_status({dv.P_SELF_WASH_BASE: 1})
+        with self.assertRaisesRegex(dv.DreameError, "self-wash base"):
+            vacuum.segment_clean_water("high", current)
+        self.assertEqual(cloud.writes, [])
+
+    def test_water_plain_model_keeps_current_4_5(self):
+        cloud = StubCloud(props={dv.P_WATER: 1})  # current: low
+        vacuum = make_vacuum(cloud)
+        self.assertEqual(vacuum.segment_clean_water(None, {}), 1)
+
+    def test_water_plain_model_unknown_refuses_no_medium_default(self):
+        cloud = StubCloud(props={})  # 4/5 absent
+        vacuum = make_vacuum(cloud)
+        with self.assertRaisesRegex(dv.DreameError, "no level was guessed"):
+            vacuum.segment_clean_water(None, {})
+
+
 class TestLoginErrorNoLeak(unittest.TestCase):
     def test_refresh_token_not_in_login_error(self):
         tmp = tempfile.TemporaryDirectory()

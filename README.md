@@ -128,6 +128,15 @@ on self-wash bases `status` reports the level as unverified
 (`"water": null, "water_unverified": true`), since 4/5 does not
 govern the mop there.
 
+For `clean-rooms`, suction and water default to the vacuum's current
+levels and are never guessed: if the current suction cannot be read,
+the clean is refused rather than defaulted to standard, and likewise
+water is never defaulted to medium. On self-wash bases the water
+level comes from the mop wetness bucket (property 2/8, a 1-3 level
+tracking the app's Mop Wetness slider; verified on r5025b, where raw
+4/5 did not track the slider at all), and the clean is refused when
+that read fails.
+
 ## Room names and the map IV
 
 Room IDs and names live inside the vacuum's saved map. The client asks
